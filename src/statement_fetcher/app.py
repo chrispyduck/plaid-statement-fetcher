@@ -56,7 +56,6 @@ from .sync import (
     refresh_statements,
     sync_statements,
 )
-from .yodlee_api import YodleeAPIError, YodleeClient
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +79,6 @@ class LinkTokenRequest(BaseModel):
 
 class LinkExchangeRequest(BaseModel):
     public_token: str
-
-
-class YodleeLinkCompleteRequest(BaseModel):
-    provider_account_id: str
 
 
 class SyncStartRequest(BaseModel):
@@ -127,12 +122,10 @@ class AppContext:
         self,
         settings: Settings,
         plaid_client: PlaidClient | None = None,
-        yodlee_client: YodleeClient | None = None,
     ) -> None:
         self.settings = settings
         self.settings.load_credentials_fallback()
         self.plaid = plaid_client or PlaidClient(self.settings)
-        self.yodlee = yodlee_client or YodleeClient(self.settings)
         self.default_service_config: dict[str, ServiceSettingValue] = {
             "plaid_language": self.settings.plaid_language,
             "plaid_country_codes": self.settings.plaid_country_codes,
@@ -202,8 +195,6 @@ def _plaid_http_exception(exc: PlaidAPIError) -> HTTPException:
 
 
 def _provider_http_exception(exc: ProviderAPIError) -> HTTPException:
-    if isinstance(exc, YodleeAPIError):
-        return _yodlee_http_exception(exc)
     if isinstance(exc, PlaidAPIError):
         return _plaid_http_exception(exc)
     return HTTPException(status_code=400, detail={"message": str(exc)})
@@ -224,34 +215,6 @@ def _map_plaid_accounts(accounts: list[dict[str, Any]]) -> list[LinkedAccount]:
             )
         )
     return mapped
-
-
-def _map_yodlee_accounts(accounts: list[dict[str, Any]]) -> list[LinkedAccount]:
-    mapped: list[LinkedAccount] = []
-    for account in accounts:
-        account_number = str(account.get("accountNumber") or "")
-        mapped.append(
-            LinkedAccount(
-                account_id=str(account["id"]),
-                account_name=account.get("accountName") or "Unnamed Account",
-                account_mask=account_number[-4:] if account_number else None,
-                account_type=account.get("accountType"),
-                account_subtype=account.get("CONTAINER"),
-            )
-        )
-    return mapped
-
-
-def _yodlee_http_exception(exc: YodleeAPIError) -> HTTPException:
-    details = exc.details or {}
-    message = details.get("errorMessage") or str(exc)
-    payload: dict[str, str | int | bool | None] = {
-        "message": message,
-        "status_code": exc.status_code,
-        "retriable": exc.retriable,
-        "error_code": details.get("errorCode"),
-    }
-    return HTTPException(status_code=400, detail=payload)
 
 
 def scheduler_tick(
@@ -302,7 +265,6 @@ def scheduler_tick(
 def create_app(
     settings: Settings | None = None,
     plaid_client: PlaidClient | None = None,
-    yodlee_client: YodleeClient | None = None,
     *,
     enable_scheduler: bool = False,
 ) -> FastAPI:
@@ -314,7 +276,7 @@ def create_app(
         logging.basicConfig(level=logging.INFO, handlers=[handler])
 
     resolved_settings = settings or Settings()
-    ctx = AppContext(resolved_settings, plaid_client=plaid_client, yodlee_client=yodlee_client)
+    ctx = AppContext(resolved_settings, plaid_client=plaid_client)
     _apply_service_overrides(ctx)
     logger.info("App startup env=%s", ctx.settings.plaid_env)
 
@@ -348,26 +310,17 @@ def create_app(
         set_log_context(item_id=linked_item.item_id, institution=linked_item.institution_name)
         try:
             logger.info(
-                "Refreshing linked item item_id=%s institution=%s provider=%s",
+                "Refreshing linked item item_id=%s institution=%s",
                 linked_item.item_id,
                 linked_item.institution_name,
-                linked_item.provider,
             )
             try:
-                if linked_item.provider == "yodlee":
-                    accounts, resolved_id, institution_name, institution_logo = (
-                        ctx.yodlee.get_accounts_for_provider_account(linked_item.item_id)
-                    )
-                    mapped_accounts = _map_yodlee_accounts(accounts)
-                else:
-                    plaid_accounts, institution_id = ctx.plaid.get_accounts(
-                        linked_item.access_token
-                    )
-                    resolved_id, institution_name, institution_logo = (
-                        ctx.plaid.get_institution_name(institution_id or linked_item.institution_id)
-                    )
-                    mapped_accounts = _map_plaid_accounts(plaid_accounts)
-            except (PlaidAPIError, YodleeAPIError) as exc:
+                plaid_accounts, institution_id = ctx.plaid.get_accounts(linked_item.access_token)
+                resolved_id, institution_name, institution_logo = ctx.plaid.get_institution_name(
+                    institution_id or linked_item.institution_id
+                )
+                mapped_accounts = _map_plaid_accounts(plaid_accounts)
+            except PlaidAPIError as exc:
                 details = exc.details or {}
                 reauth_required = details.get("error_code") == "ITEM_LOGIN_REQUIRED"
                 logger.error(
@@ -678,56 +631,6 @@ def create_app(
             "accounts_count": len(linked_item.accounts),
         }
 
-    @app.post("/api/yodlee/fastlink/session")
-    def create_yodlee_fastlink_session() -> dict[str, str]:
-        logger.info("Create Yodlee FastLink session requested")
-        try:
-            session = ctx.yodlee.create_fastlink_session()
-        except YodleeAPIError as exc:
-            logger.exception("Create Yodlee FastLink session failed")
-            raise _yodlee_http_exception(exc) from exc
-        return session
-
-    @app.post("/api/yodlee/link/complete")
-    def complete_yodlee_link(payload: YodleeLinkCompleteRequest) -> dict[str, str | int]:
-        logger.info(
-            "Completing Yodlee link provider_account_id=%s",
-            payload.provider_account_id,
-        )
-        try:
-            accounts, provider_id, provider_name, provider_logo = (
-                ctx.yodlee.get_accounts_for_provider_account(payload.provider_account_id)
-            )
-        except YodleeAPIError as exc:
-            logger.exception("Completing Yodlee link failed")
-            raise _yodlee_http_exception(exc) from exc
-
-        if not ctx.settings.yodlee_login_name:
-            raise HTTPException(status_code=500, detail="Yodlee login name is not configured")
-
-        linked_item = LinkedItem(
-            provider="yodlee",
-            institution_id=provider_id,
-            institution_name=provider_name,
-            institution_logo=provider_logo,
-            item_id=payload.provider_account_id,
-            access_token=ctx.settings.yodlee_login_name,
-            accounts=_map_yodlee_accounts(accounts),
-        )
-        upsert_linked_item(ctx.settings, linked_item)
-        merge_duplicate_accounts_unless_syncing()
-        logger.info(
-            "Linked Yodlee item stored item_id=%s institution=%s accounts=%s",
-            linked_item.item_id,
-            provider_name,
-            len(linked_item.accounts),
-        )
-        return {
-            "status": "linked",
-            "item_id": linked_item.item_id,
-            "accounts_count": len(linked_item.accounts),
-        }
-
     def _launch_sync_job(payload: SyncStartRequest, *, trigger: str = "manual") -> str:
         job_id = str(uuid4())
         started_at = datetime.now(UTC).isoformat()
@@ -775,7 +678,6 @@ def create_app(
                 summary = sync_statements(
                     ctx.settings,
                     plaid_client=ctx.plaid,
-                    yodlee_client=ctx.yodlee,
                     job_id=job_id,
                     dry_run=payload.dry_run,
                     since=since_date,
@@ -886,7 +788,6 @@ def create_app(
                 summary = refresh_statements(
                     ctx.settings,
                     plaid_client=ctx.plaid,
-                    yodlee_client=ctx.yodlee,
                     job_id=job_id,
                     progress_callback=on_progress,
                     event_callback=lambda event_type, message, metadata: add_event(

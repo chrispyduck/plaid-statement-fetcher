@@ -24,7 +24,6 @@ from .storage import (
     set_item_login_required,
     statement_dedupe_key,
 )
-from .yodlee_api import YodleeClient
 
 logger = logging.getLogger(__name__)
 
@@ -87,13 +86,10 @@ def merge_duplicate_linked_items(settings: Settings, plaid: PlaidClient) -> list
     removed_items = merge_duplicate_accounts(settings)
     for item in removed_items:
         logger.info(
-            "Removed superseded linked item item_id=%s institution=%s provider=%s",
+            "Removed superseded linked item item_id=%s institution=%s",
             item.item_id,
             item.institution_name,
-            item.provider,
         )
-        if item.provider != "plaid":
-            continue
         # Best-effort: the item is already gone locally, this just stops Plaid from
         # keeping (and billing for) a connection nothing uses any more.
         try:
@@ -232,13 +228,7 @@ def _retry_download(
 
 
 def _provider_error_code(exc: ProviderAPIError) -> tuple[str | None, bool]:
-    """Return (error_code, reauth_required) for a provider error.
-
-    Yodlee's reauth-required error code(s) aren't documented publicly, so only
-    Plaid's ITEM_LOGIN_REQUIRED is recognized for now; a Yodlee login failure
-    surfaces as a plain error until its real code is identified from a live
-    response and added here.
-    """
+    """Return (error_code, reauth_required) for a provider error."""
     error_code = (exc.details or {}).get("error_code")
     return error_code, error_code == "ITEM_LOGIN_REQUIRED"
 
@@ -277,7 +267,6 @@ def refresh_statements(
     settings: Settings,
     *,
     plaid_client: PlaidClient | None = None,
-    yodlee_client: YodleeClient | None = None,
     progress_callback: Callable[[RefreshSummary], None] | None = None,
     event_callback: Callable[[str, str, dict[str, str | int] | None], None] | None = None,
     job_id: str | None = None,
@@ -295,7 +284,6 @@ def refresh_statements(
     logger.info("Statement refresh started job_id=%s", job_id)
     summary = RefreshSummary()
     plaid = plaid_client or PlaidClient(settings)
-    yodlee = yodlee_client or YodleeClient(settings)
     pace_plaid_requests = _make_pacer(settings)
 
     config = load_configuration(settings)
@@ -312,7 +300,12 @@ def refresh_statements(
         ]
         refresh_end = settings.statements_end_date or date.today()
         refresh_start = (
-            max(known_statement_dates)
+            # +1 day: a refresh window that still includes the newest statement we
+            # already have causes some institutions (seen with Chase and Navy Federal)
+            # to re-mint that statement under a brand new statement_id on every refresh,
+            # which then looks like a new statement to sync_statements and gets
+            # downloaded again every cycle.
+            max(known_statement_dates) + timedelta(days=1)
             if known_statement_dates
             else settings.statements_start_date or (refresh_end - timedelta(days=730))
         )
@@ -327,15 +320,10 @@ def refresh_statements(
             )
             continue
 
-        if linked_item.provider == "yodlee":
-            request_id_call: Callable[[], str | None] = partial(
-                yodlee.refresh_statements_for_item, linked_item, refresh_start, refresh_end
-            )
-        else:
-            pace_plaid_requests()
-            request_id_call = partial(
-                plaid.refresh_statements, linked_item.access_token, refresh_start, refresh_end
-            )
+        pace_plaid_requests()
+        request_id_call: Callable[[], str | None] = partial(
+            plaid.refresh_statements, linked_item.access_token, refresh_start, refresh_end
+        )
         try:
             request_id = request_id_call()
             logger.info(
@@ -392,7 +380,6 @@ def sync_statements(
     settings: Settings,
     *,
     plaid_client: PlaidClient | None = None,
-    yodlee_client: YodleeClient | None = None,
     dry_run: bool = False,
     since: date | None = None,
     account_id: str | None = None,
@@ -412,7 +399,6 @@ def sync_statements(
     )
     summary = SyncSummary()
     plaid = plaid_client or PlaidClient(settings)
-    yodlee = yodlee_client or YodleeClient(settings)
 
     if not dry_run:
         merge_duplicate_linked_items(settings, plaid)
@@ -421,6 +407,14 @@ def sync_statements(
     state = load_state(settings)
     existing_keys = {entry.dedupe_key for entry in state.downloaded_statements}
     existing_entries = {entry.dedupe_key: entry for entry in state.downloaded_statements}
+    # Belt-and-suspenders against providers re-minting a statement_id for a period we
+    # already downloaded (see refresh_statements' window comment): if an account/date
+    # we already have comes back under a statement_id we've never seen, treat it as
+    # the same statement rather than downloading (and filing) it a second time.
+    existing_period_keys = {
+        (entry.institution_name, entry.account_id, entry.statement_date)
+        for entry in state.downloaded_statements
+    }
     pace_plaid_requests = _make_pacer(settings)
     logger.info("Sync covers %s linked item(s)", len(config.linked_items))
 
@@ -439,11 +433,8 @@ def sync_statements(
         )
         account_aliases = {account.account_id: account.alias for account in linked_item.accounts}
         try:
-            if linked_item.provider == "yodlee":
-                response = yodlee.list_statements_for_item(linked_item)
-            else:
-                pace_plaid_requests()
-                response = plaid.list_statements(linked_item.access_token)
+            pace_plaid_requests()
+            response = plaid.list_statements(linked_item.access_token)
         except ProviderAPIError as exc:
             summary.errors += 1
             _, reauth_required = _provider_error_code(exc)
@@ -537,6 +528,9 @@ def sync_statements(
                     statement_id,
                 )
                 if dedupe_key in existing_keys:
+                    existing_for_account += 1
+                    continue
+                if (institution_name, response_account_id, statement_date) in existing_period_keys:
                     existing_for_account += 1
                     continue
                 if since and statement_date < since:
@@ -637,6 +631,25 @@ def sync_statements(
                         progress_callback(summary)
                     continue
 
+                period_key = (institution_name, response_account_id, statement_date)
+                if period_key in existing_period_keys:
+                    summary.skipped_existing += 1
+                    if event_callback:
+                        event_callback(
+                            "statement_duplicate_period",
+                            "Statement skipped: a statement was already downloaded for "
+                            "this account and date under a different statement_id",
+                            {
+                                "account_id": response_account_id,
+                                "statement_id": statement_id,
+                                "statement_date": statement_date.isoformat(),
+                                "dedupe_key": dedupe_key,
+                            },
+                        )
+                    if progress_callback:
+                        progress_callback(summary)
+                    continue
+
                 if max_downloads is not None and summary.downloaded >= max_downloads:
                     summary.skipped_filtered += 1
                     if event_callback:
@@ -668,23 +681,16 @@ def sync_statements(
                         progress_callback(summary)
                     continue
 
-                if linked_item.provider == "yodlee":
-                    download_call: Callable[[], tuple[bytes, str | None]] = partial(
-                        yodlee.download_statement_for_item, linked_item, statement_id
-                    )
-                    download_pace_callback = None
-                else:
-                    download_call = partial(
-                        plaid.download_statement, linked_item.access_token, statement_id
-                    )
-                    download_pace_callback = pace_plaid_requests
+                download_call: Callable[[], tuple[bytes, str | None]] = partial(
+                    plaid.download_statement, linked_item.access_token, statement_id
+                )
 
                 try:
                     pdf_bytes, plaid_hash = _retry_download(
                         settings,
                         download_call,
                         statement_id,
-                        pace_callback=download_pace_callback,
+                        pace_callback=pace_plaid_requests,
                     )
                 except ProviderAPIError as exc:
                     summary.errors += 1
@@ -751,6 +757,7 @@ def sync_statements(
                 )
                 existing_entries[dedupe_key] = state.downloaded_statements[-1]
                 existing_keys.add(dedupe_key)
+                existing_period_keys.add(period_key)
                 summary.downloaded += 1
                 if event_callback:
                     event_callback(

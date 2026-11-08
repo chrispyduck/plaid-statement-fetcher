@@ -12,7 +12,6 @@ from statement_fetcher.storage import (
     upsert_linked_item,
 )
 from statement_fetcher.sync import refresh_statements, sync_statements
-from statement_fetcher.yodlee_api import YodleeAPIError
 
 
 class FakeSyncPlaidClient:
@@ -80,6 +79,83 @@ def test_sync_downloads_and_dedupes(tmp_path) -> None:
     state = load_state(settings)
     assert len(state.downloaded_statements) == 1
     assert "2026-06-30" in state.downloaded_statements[0].file_path
+
+
+class FakeSyncPlaidClientReissuesStatementId:
+    """Lists the already-downloaded statement_id alongside a brand new one for the same
+    account/date, as observed in production for Chase/Navy Federal after a refresh
+    window kept re-covering the newest known statement date.
+    """
+
+    def __init__(self) -> None:
+        self.download_calls: list[str] = []
+
+    def list_statements(self, access_token: str) -> dict:
+        return {
+            "institution_name": "Chase",
+            "accounts": [
+                {
+                    "account_id": "acc_1",
+                    "account_name": "Everyday Checking",
+                    "statements": [
+                        {
+                            "statement_id": "stmt_1",
+                            "date_posted": "2026-06-30",
+                            "month": 6,
+                            "year": 2026,
+                        },
+                        {
+                            "statement_id": "stmt_1_reissued",
+                            "date_posted": "2026-06-30",
+                            "month": 6,
+                            "year": 2026,
+                        },
+                    ],
+                }
+            ],
+        }
+
+    def download_statement(self, access_token: str, statement_id: str) -> tuple[bytes, str | None]:
+        self.download_calls.append(statement_id)
+        return b"%PDF-1.7 fake", None
+
+
+def test_sync_skips_statement_reissued_under_new_id_for_same_period(tmp_path) -> None:
+    settings = Settings(plaid_env="sandbox", PSF_CONFIG_ROOT=tmp_path)
+
+    linked_item = LinkedItem(
+        institution_id="ins_1",
+        institution_name="Chase",
+        item_id="item_1",
+        access_token="access_1",
+        accounts=[LinkedAccount(account_id="acc_1", account_name="Checking")],
+    )
+    upsert_linked_item(settings, linked_item)
+
+    first_client = FakeSyncPlaidClient()
+    first = sync_statements(settings, plaid_client=first_client)
+    assert first.downloaded == 1
+
+    reissue_client = FakeSyncPlaidClientReissuesStatementId()
+    captured_events: list[tuple[str, str, dict[str, str | int] | None]] = []
+    second = sync_statements(
+        settings,
+        plaid_client=reissue_client,
+        event_callback=lambda event_type, message, metadata: captured_events.append(
+            (event_type, message, metadata)
+        ),
+    )
+
+    # Neither the already-known statement_id nor the newly-reissued one for the same
+    # account/date should trigger a fresh download.
+    assert second.downloaded == 0
+    assert reissue_client.download_calls == []
+    assert [event_type for event_type, _m, _meta in captured_events].count(
+        "statement_duplicate_period"
+    ) == 1
+
+    state = load_state(settings)
+    assert len(state.downloaded_statements) == 1
 
 
 def test_sync_since_filter(tmp_path) -> None:
@@ -186,12 +262,14 @@ def test_refresh_statements_narrows_window_from_known_statements(tmp_path) -> No
     assert len(client.refresh_calls) == 1
 
     # Download a statement, then refresh again: the window should narrow to start
-    # from the newest statement already on disk.
+    # the day after the newest statement already on disk, so the refresh request
+    # itself doesn't re-cover (and risk re-minting the id of) a statement we already
+    # have.
     sync_statements(settings, plaid_client=client)
     refresh_statements(settings, plaid_client=client)
 
     assert len(client.refresh_calls) == 2
-    assert client.refresh_calls[1][0] == date(2026, 6, 30)
+    assert client.refresh_calls[1][0] == date(2026, 7, 1)
 
 
 class FakeSyncPlaidClientRefreshFails:
@@ -353,146 +431,6 @@ def test_refresh_statements_handles_failure_per_item(tmp_path) -> None:
     assert summary.failed == 1
     event_types = [event_type for event_type, _message, _metadata in captured_events]
     assert "statement_refresh_failed" in event_types
-
-
-class FakeSyncYodleeClient:
-    def __init__(self) -> None:
-        self.download_calls = 0
-        self.refresh_calls: list[str] = []
-
-    def refresh_statements_for_item(self, linked_item: LinkedItem, start_date, end_date) -> str:
-        assert linked_item.item_id == "provacc_1"
-        self.refresh_calls.append(linked_item.item_id)
-        return "req_yodlee"
-
-    def list_statements_for_item(self, linked_item: LinkedItem) -> dict:
-        assert linked_item.item_id == "provacc_1"
-        return {
-            "institution_name": "Dag Site",
-            "accounts": [
-                {
-                    "account_id": "yacc_1",
-                    "account_name": "Yodlee Checking",
-                    "statements": [
-                        {"statement_id": "doc_1", "date_posted": "2026-06-30"},
-                    ],
-                }
-            ],
-        }
-
-    def download_statement_for_item(
-        self, linked_item: LinkedItem, statement_id: str
-    ) -> tuple[bytes, None]:
-        assert linked_item.item_id == "provacc_1"
-        assert statement_id == "doc_1"
-        self.download_calls += 1
-        return b"%PDF-1.7 fake-yodlee", None
-
-
-def test_sync_handles_plaid_and_yodlee_items_together(tmp_path) -> None:
-    settings = Settings(plaid_env="sandbox", PSF_CONFIG_ROOT=tmp_path)
-
-    upsert_linked_item(
-        settings,
-        LinkedItem(
-            provider="plaid",
-            institution_id="ins_1",
-            institution_name="Chase",
-            item_id="item_1",
-            access_token="access_1",
-            accounts=[LinkedAccount(account_id="acc_1", account_name="Checking")],
-        ),
-    )
-    upsert_linked_item(
-        settings,
-        LinkedItem(
-            provider="yodlee",
-            institution_id="16445",
-            institution_name="Dag Site",
-            item_id="provacc_1",
-            access_token="sbMem1",
-            accounts=[LinkedAccount(account_id="yacc_1", account_name="Checking")],
-        ),
-    )
-
-    plaid_client = FakeSyncPlaidClient()
-    yodlee_client = FakeSyncYodleeClient()
-
-    summary = sync_statements(settings, plaid_client=plaid_client, yodlee_client=yodlee_client)
-
-    assert summary.downloaded == 2
-    assert plaid_client.download_calls == 1
-    assert yodlee_client.download_calls == 1
-
-    config = load_configuration(settings)
-    providers = {item.item_id: item.provider for item in config.linked_items}
-    assert providers == {"item_1": "plaid", "provacc_1": "yodlee"}
-
-
-def test_refresh_statements_dispatches_to_yodlee_client(tmp_path) -> None:
-    settings = Settings(plaid_env="sandbox", PSF_CONFIG_ROOT=tmp_path)
-
-    upsert_linked_item(
-        settings,
-        LinkedItem(
-            provider="yodlee",
-            institution_id="16445",
-            institution_name="Dag Site",
-            item_id="provacc_1",
-            access_token="sbMem1",
-            accounts=[LinkedAccount(account_id="yacc_1", account_name="Checking")],
-        ),
-    )
-
-    yodlee_client = FakeSyncYodleeClient()
-    summary = refresh_statements(settings, yodlee_client=yodlee_client)
-
-    assert summary.requested == 1
-    assert yodlee_client.refresh_calls == ["provacc_1"]
-
-
-class FakeSyncYodleeClientReauthFails:
-    def list_statements_for_item(self, linked_item: LinkedItem) -> dict:
-        raise YodleeAPIError(
-            "Yodlee API request failed",
-            status_code=401,
-            details={"error_code": "ITEM_LOGIN_REQUIRED", "errorCode": "Y999"},
-        )
-
-    def download_statement_for_item(self, linked_item, statement_id):
-        raise AssertionError("no downloads expected")
-
-
-def test_sync_flags_yodlee_item_login_required(tmp_path) -> None:
-    settings = Settings(plaid_env="sandbox", PSF_CONFIG_ROOT=tmp_path)
-
-    upsert_linked_item(
-        settings,
-        LinkedItem(
-            provider="yodlee",
-            institution_id="16445",
-            institution_name="Dag Site",
-            item_id="provacc_1",
-            access_token="sbMem1",
-            accounts=[LinkedAccount(account_id="yacc_1", account_name="Checking")],
-        ),
-    )
-
-    captured_events: list[tuple[str, str, dict[str, str | int] | None]] = []
-    summary = sync_statements(
-        settings,
-        yodlee_client=FakeSyncYodleeClientReauthFails(),
-        event_callback=lambda event_type, message, metadata: captured_events.append(
-            (event_type, message, metadata)
-        ),
-    )
-
-    assert summary.errors == 1
-    event_types = [event_type for event_type, _message, _metadata in captured_events]
-    assert "item_login_required" in event_types
-
-    config = load_configuration(settings)
-    assert config.linked_items[0].login_required is True
 
 
 class FakeRelinkedPlaidClient:

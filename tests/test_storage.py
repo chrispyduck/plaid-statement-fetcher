@@ -91,21 +91,9 @@ def test_provider_defaults_to_plaid_and_round_trips(tmp_path) -> None:
             accounts=[LinkedAccount(account_id="acc_1", account_name="Checking")],
         ),
     )
-    upsert_linked_item(
-        settings,
-        LinkedItem(
-            provider="yodlee",
-            institution_id="16445",
-            institution_name="Dag Site",
-            item_id="provacc_1",
-            access_token="sbMem1",
-            accounts=[LinkedAccount(account_id="acc_2", account_name="Savings")],
-        ),
-    )
 
     config = load_configuration(settings)
-    providers = {item.item_id: item.provider for item in config.linked_items}
-    assert providers == {"item_1": "plaid", "provacc_1": "yodlee"}
+    assert config.linked_items[0].provider == "plaid"
 
 
 def test_migrates_pre_provider_column_linked_items_table(tmp_path) -> None:
