@@ -36,7 +36,6 @@ def _initialize_database(path: Path) -> None:
 
             CREATE TABLE IF NOT EXISTS linked_items (
                 item_id TEXT PRIMARY KEY,
-                provider TEXT NOT NULL DEFAULT 'plaid',
                 institution_id TEXT NOT NULL,
                 institution_name TEXT NOT NULL,
                 institution_logo TEXT,
@@ -122,10 +121,6 @@ def _initialize_database(path: Path) -> None:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(linked_items)").fetchall()}
         if "institution_logo" not in columns:
             conn.execute("ALTER TABLE linked_items ADD COLUMN institution_logo TEXT")
-        if "provider" not in columns:
-            conn.execute(
-                "ALTER TABLE linked_items ADD COLUMN provider TEXT NOT NULL DEFAULT 'plaid'"
-            )
         if "login_required" not in columns:
             conn.execute(
                 "ALTER TABLE linked_items ADD COLUMN login_required INTEGER NOT NULL DEFAULT 0"
@@ -159,7 +154,6 @@ def load_configuration(settings: Settings) -> ConfigurationFile:
             """
             SELECT
                 item_id,
-                provider,
                 institution_id,
                 institution_name,
                 institution_logo,
@@ -203,7 +197,6 @@ def load_configuration(settings: Settings) -> ConfigurationFile:
     for row in items_rows:
         linked_items.append(
             LinkedItem(
-                provider=row["provider"],
                 institution_id=row["institution_id"],
                 institution_name=row["institution_name"],
                 institution_logo=row["institution_logo"],
@@ -238,18 +231,16 @@ def save_configuration(settings: Settings, config: ConfigurationFile) -> None:
                 """
                 INSERT INTO linked_items (
                     item_id,
-                    provider,
                     institution_id,
                     institution_name,
                     institution_logo,
                     access_token,
                     created_at,
                     updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item.item_id,
-                    item.provider,
                     item.institution_id,
                     item.institution_name,
                     item.institution_logo,
@@ -414,7 +405,7 @@ def statement_dedupe_key(
 def _account_match_key(row: sqlite3.Row) -> tuple[str, str, str, str]:
     """Identify the same real-world account across separately-linked items.
 
-    Providers mint fresh account_ids for every new item, so linking the same login a
+    Plaid mints fresh account_ids for every new item, so linking the same login a
     second time yields different ids for identical accounts. Mask + type/subtype is
     what stays stable; accounts without a mask (e.g. mortgages) fall back to name.
     """
@@ -428,12 +419,12 @@ def _account_match_key(row: sqlite3.Row) -> tuple[str, str, str, str]:
 def merge_duplicate_accounts(settings: Settings) -> list[LinkedItem]:
     """Fold accounts duplicated across items at the same institution into the newest item.
 
-    Linking an institution again through a fresh Link/FastLink session (instead of
+    Linking an institution again through a fresh Link session (instead of
     reconnecting the existing item) creates a second item whose accounts duplicate the
     first one's. For each duplicate, the newer item's account wins: it inherits the
     older account's alias, downloaded statements and events, and the older account is
     removed. Older items left with no accounts are deleted and returned so the caller
-    can also remove them at the provider.
+    can also remove them at Plaid.
 
     Two items are only treated as the same login when they share at least one account
     by mask, so that unrelated logins at one institution don't get merged on account
@@ -446,7 +437,6 @@ def merge_duplicate_accounts(settings: Settings) -> list[LinkedItem]:
             """
             SELECT
                 item_id,
-                provider,
                 institution_id,
                 institution_name,
                 institution_logo,
@@ -482,10 +472,7 @@ def merge_duplicate_accounts(settings: Settings) -> list[LinkedItem]:
             older_accounts = accounts_by_key.get(older["item_id"], {})
             # Newest first, so each duplicate goes straight to its final home.
             for newer in reversed(items[index + 1 :]):
-                if (newer["provider"], newer["institution_id"]) != (
-                    older["provider"],
-                    older["institution_id"],
-                ):
+                if newer["institution_id"] != older["institution_id"]:
                     continue
                 newer_accounts = accounts_by_key.get(newer["item_id"], {})
                 shared_keys = older_accounts.keys() & newer_accounts.keys()
@@ -580,7 +567,6 @@ def merge_duplicate_accounts(settings: Settings) -> list[LinkedItem]:
             )
             removed_items.append(
                 LinkedItem(
-                    provider=item["provider"],
                     institution_id=item["institution_id"],
                     institution_name=item["institution_name"],
                     institution_logo=item["institution_logo"],
@@ -620,7 +606,6 @@ def upsert_linked_item(settings: Settings, linked_item: LinkedItem) -> None:
             """
             INSERT INTO linked_items (
                 item_id,
-                provider,
                 institution_id,
                 institution_name,
                 institution_logo,
@@ -629,9 +614,8 @@ def upsert_linked_item(settings: Settings, linked_item: LinkedItem) -> None:
                 updated_at,
                 login_required,
                 login_required_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)
             ON CONFLICT(item_id) DO UPDATE SET
-                provider = excluded.provider,
                 institution_id = excluded.institution_id,
                 institution_name = excluded.institution_name,
                 institution_logo = excluded.institution_logo,
@@ -642,7 +626,6 @@ def upsert_linked_item(settings: Settings, linked_item: LinkedItem) -> None:
             """,
             (
                 linked_item.item_id,
-                linked_item.provider,
                 linked_item.institution_id,
                 linked_item.institution_name,
                 linked_item.institution_logo,
@@ -752,7 +735,6 @@ def get_account_details(settings: Settings, account_id: str) -> dict[str, Any] |
                 la.account_subtype,
                 la.alias,
                 li.item_id,
-                li.provider,
                 li.institution_id,
                 li.institution_name,
                 li.created_at,
@@ -777,7 +759,6 @@ def get_account_details(settings: Settings, account_id: str) -> dict[str, Any] |
         "account_subtype": row["account_subtype"],
         "alias": row["alias"],
         "item_id": row["item_id"],
-        "provider": row["provider"],
         "institution_id": row["institution_id"],
         "institution_name": row["institution_name"],
         "linked_created_at": row["created_at"],

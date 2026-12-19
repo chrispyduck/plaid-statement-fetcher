@@ -31,7 +31,9 @@ Build a production-ready web application that:
 
 - Link token create/exchange endpoints.
 - Account list/detail/alias/remove endpoints.
-- Sync start/status/jobs endpoints.
+- Sync and refresh start/status/jobs endpoints.
+- Scheduled refresh followed by a delayed sync.
+- Reconnect flow for institutions requiring reauthentication.
 - Event query endpoint.
 - Service config read/update endpoints.
 
