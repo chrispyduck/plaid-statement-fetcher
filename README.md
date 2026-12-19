@@ -15,10 +15,26 @@ Statement Fetcher is a split web application for linking accounts with Plaid and
 - Backend service:
   - Plaid link token creation + exchange
   - Linked account and alias management
-  - Statement sync orchestration + detailed event logs
+  - Statement refresh and sync jobs (manual or scheduled) + detailed event logs
+  - Reauthentication (`ITEM_LOGIN_REQUIRED`) detection and reconnect via Plaid Link update mode
+  - Duplicate account merging when an institution is linked again
   - Runtime service configuration persistence
 
 State is stored in `config/state.db` (SQLite) and PDFs in `config/output`.
+
+### Refresh and sync
+
+Plaid's Statements product only fetches statements once, at Link time, so two separate jobs are used:
+
+- **Refresh** asks Plaid to check each institution for newly posted statements.
+- **Sync** lists and downloads statements, skipping ones already downloaded.
+
+When the backend runs via `serve`, a scheduler checks every 5 minutes. It starts a refresh every
+`PSF_REFRESH_INTERVAL_HOURS` and a sync `PSF_FETCH_AFTER_REFRESH_HOURS` after each refresh completes,
+since Plaid gives no completion signal. Either job can also be started manually from the Sync page.
+An institution that needs reauthentication is flagged in the UI and does not stop other
+institutions from syncing. Re-linking an institution creates new accounts that are merged into the
+existing ones, keeping aliases, statements and events.
 
 ## Repository Layout
 
@@ -70,10 +86,16 @@ Core settings:
 - `PSF_RETRY_MAX_ATTEMPTS=5`
 - `PSF_RETRY_BASE_DELAY_SECONDS=1`
 - `PSF_RETRY_MAX_DELAY_SECONDS=30`
+- `PSF_SYNC_MIN_INTERVAL_SECONDS=0.35` (minimum spacing between Plaid requests)
+- `PSF_REFRESH_INTERVAL_HOURS=168` (how often the scheduler requests a refresh)
+- `PSF_FETCH_AFTER_REFRESH_HOURS=24` (delay between a completed refresh and the scheduled sync)
+- `PSF_STATEMENTS_START_DATE` / `PSF_STATEMENTS_END_DATE` (optional `YYYY-MM-DD` statement window; defaults to the last 730 days)
 
 Notes:
 - `PLAID_ENV` is a mode flag only; state path does not branch by env.
-- `PSF_ENCRYPTION_SECRET` enables encryption at rest for sensitive persisted values.
+- `PSF_ENCRYPTION_SECRET` enables encryption at rest for access tokens. Keep it stable: if it is lost
+  or changed, stored tokens can no longer be decrypted and institutions must be linked again.
+- Credentials may alternatively be read from a `credentials.json` in the working directory (gitignored).
 - Service configuration page can override selected non-secret settings at runtime.
 
 ## Local Development
@@ -218,12 +240,22 @@ This triggers the `Release` workflow.
 1. Open frontend URL.
 2. Link an institution from the Home page via "Link via Plaid".
 3. Manage aliases or remove accounts on Account Details page.
-4. Start sync from Sync page and watch logs.
-5. Adjust non-secret runtime options in Service Configuration page.
+4. Start a refresh or sync from the Sync page and watch logs (or let the scheduler do it).
+5. If an account shows that it needs reauthentication, use its reconnect action to re-run Plaid Link.
+6. Adjust non-secret runtime options in Service Configuration page.
+
+### CLI
+
+```bash
+uv run statement-fetcher status
+uv run statement-fetcher link list
+uv run statement-fetcher fetch --dry-run [--since YYYY-MM-DD] [--account-id ID] [--max-downloads N]
+```
 
 ## Security and Production Notes
 
-- Access tokens are stored plaintext in SQLite by design currently.
+- Access tokens are encrypted in SQLite when `PSF_ENCRYPTION_SECRET` is set, and stored in plaintext
+  otherwise. Always set it in production. Downloaded PDFs are not encrypted.
 - Run backend PVC on encrypted storage class for production.
 - Restrict ingress host/TLS to real domain and managed certs.
 - Consider network policies limiting frontend<->backend and egress to Plaid only.

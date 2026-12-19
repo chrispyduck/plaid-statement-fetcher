@@ -6,7 +6,6 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 Environment = Literal["sandbox", "production"]
-Provider = Literal["plaid"]
 
 
 class LinkedAccount(BaseModel):
@@ -19,7 +18,6 @@ class LinkedAccount(BaseModel):
 
 
 class LinkedItem(BaseModel):
-    provider: Provider = "plaid"
     institution_id: str
     institution_name: str
     institution_logo: str | None = None

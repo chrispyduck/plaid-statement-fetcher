@@ -13,8 +13,7 @@ from pathlib import Path
 
 from .logging_utils import set_log_context
 from .models import DownloadedStatement, LinkedItem, StateFile
-from .plaid_api import PlaidClient
-from .provider_errors import ProviderAPIError
+from .plaid_api import PlaidAPIError, PlaidClient
 from .settings import Settings
 from .storage import (
     load_configuration,
@@ -94,7 +93,7 @@ def merge_duplicate_linked_items(settings: Settings, plaid: PlaidClient) -> list
         # keeping (and billing for) a connection nothing uses any more.
         try:
             plaid.remove_item(item.access_token)
-        except ProviderAPIError as exc:
+        except PlaidAPIError as exc:
             logger.warning(
                 "Removing superseded item at Plaid failed item_id=%s: %s", item.item_id, exc
             )
@@ -109,9 +108,9 @@ def _adopt_reissued_statements(
     existing_entries: dict[str, DownloadedStatement],
     existing_keys: set[str],
 ) -> None:
-    """Re-key already-downloaded statements whose statement_id the provider has changed.
+    """Re-key already-downloaded statements whose statement_id Plaid has changed.
 
-    Statement ids are scoped to the provider item, so once a re-linked item has replaced
+    Statement ids are scoped to the Plaid item, so once a re-linked item has replaced
     an older one (see `merge_duplicate_accounts`), every statement comes back under a new
     id. A listed statement that isn't known yet is matched to a downloaded record for the
     same account and date whose id is no longer listed; if exactly one such record
@@ -203,7 +202,7 @@ def _retry_download(
                 attempt,
             )
             return download_call()
-        except ProviderAPIError as exc:
+        except PlaidAPIError as exc:
             should_retry = exc.retriable and attempt < settings.retry_max_attempts
             if not should_retry:
                 logger.error(
@@ -227,26 +226,26 @@ def _retry_download(
             time.sleep(delay + jitter)
 
 
-def _provider_error_code(exc: ProviderAPIError) -> tuple[str | None, bool]:
-    """Return (error_code, reauth_required) for a provider error."""
+def _plaid_error_code(exc: PlaidAPIError) -> tuple[str | None, bool]:
+    """Return (error_code, reauth_required) for a Plaid error."""
     error_code = (exc.details or {}).get("error_code")
     return error_code, error_code == "ITEM_LOGIN_REQUIRED"
 
 
-def _note_item_provider_error(
+def _note_item_plaid_error(
     settings: Settings,
     linked_item: LinkedItem,
-    exc: ProviderAPIError,
+    exc: PlaidAPIError,
     event_callback: Callable[[str, str, dict[str, str | int] | None], None] | None,
     *,
     event_type: str,
     message: str,
 ) -> bool:
-    """Record a provider failure against a linked item, flagging ITEM_LOGIN_REQUIRED so
+    """Record a Plaid failure against a linked item, flagging ITEM_LOGIN_REQUIRED so
     the UI can surface it and the next successful call against the item clears it again.
     Returns whether the item needs reauthentication.
     """
-    error_code, reauth_required = _provider_error_code(exc)
+    error_code, reauth_required = _plaid_error_code(exc)
     if reauth_required:
         set_item_login_required(settings, linked_item.item_id, required=True)
     if event_callback:
@@ -337,7 +336,7 @@ def refresh_statements(
             if event_callback:
                 event_callback(
                     "statement_refresh_requested",
-                    "Requested provider check for newly posted statements",
+                    "Requested Plaid check for newly posted statements",
                     {
                         "item_id": linked_item.item_id,
                         "institution_name": linked_item.institution_name,
@@ -345,7 +344,7 @@ def refresh_statements(
                         "end_date": refresh_end.isoformat(),
                     },
                 )
-        except ProviderAPIError as exc:
+        except PlaidAPIError as exc:
             # Best-effort: some items/institutions may not support refresh. A failure
             # here just means /statements/list won't show anything new for this item
             # until the next attempt.
@@ -355,7 +354,7 @@ def refresh_statements(
                 linked_item.item_id,
                 exc,
             )
-            _note_item_provider_error(
+            _note_item_plaid_error(
                 settings,
                 linked_item,
                 exc,
@@ -407,7 +406,7 @@ def sync_statements(
     state = load_state(settings)
     existing_keys = {entry.dedupe_key for entry in state.downloaded_statements}
     existing_entries = {entry.dedupe_key: entry for entry in state.downloaded_statements}
-    # Belt-and-suspenders against providers re-minting a statement_id for a period we
+    # Belt-and-suspenders against Plaid re-minting a statement_id for a period we
     # already downloaded (see refresh_statements' window comment): if an account/date
     # we already have comes back under a statement_id we've never seen, treat it as
     # the same statement rather than downloading (and filing) it a second time.
@@ -435,10 +434,10 @@ def sync_statements(
         try:
             pace_plaid_requests()
             response = plaid.list_statements(linked_item.access_token)
-        except ProviderAPIError as exc:
+        except PlaidAPIError as exc:
             summary.errors += 1
-            _, reauth_required = _provider_error_code(exc)
-            _note_item_provider_error(
+            _, reauth_required = _plaid_error_code(exc)
+            _note_item_plaid_error(
                 settings,
                 linked_item,
                 exc,
@@ -692,9 +691,9 @@ def sync_statements(
                         statement_id,
                         pace_callback=pace_plaid_requests,
                     )
-                except ProviderAPIError as exc:
+                except PlaidAPIError as exc:
                     summary.errors += 1
-                    _, reauth_required = _provider_error_code(exc)
+                    _, reauth_required = _plaid_error_code(exc)
                     if reauth_required:
                         set_item_login_required(settings, linked_item.item_id, required=True)
                     logger.exception(

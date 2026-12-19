@@ -18,7 +18,6 @@ from pydantic import BaseModel, Field
 from .logging_utils import ContextualFormatter, set_log_context
 from .models import LinkedAccount, LinkedItem
 from .plaid_api import PlaidAPIError, PlaidClient
-from .provider_errors import ProviderAPIError
 from .settings import Settings
 from .storage import (
     add_event,
@@ -194,12 +193,6 @@ def _plaid_http_exception(exc: PlaidAPIError) -> HTTPException:
     return HTTPException(status_code=400, detail=payload)
 
 
-def _provider_http_exception(exc: ProviderAPIError) -> HTTPException:
-    if isinstance(exc, PlaidAPIError):
-        return _plaid_http_exception(exc)
-    return HTTPException(status_code=400, detail={"message": str(exc)})
-
-
 def _map_plaid_accounts(accounts: list[dict[str, Any]]) -> list[LinkedAccount]:
     mapped: list[LinkedAccount] = []
     for account in accounts:
@@ -347,7 +340,6 @@ def create_app(
                     )
                 raise
             refreshed_item = LinkedItem(
-                provider=linked_item.provider,
                 institution_id=resolved_id,
                 institution_name=institution_name,
                 institution_logo=institution_logo,
@@ -416,7 +408,6 @@ def create_app(
             for account in item.accounts:
                 rows.append(
                     {
-                        "provider": item.provider,
                         "institution_id": item.institution_id,
                         "institution_name": item.institution_name,
                         "institution_logo": item.institution_logo,
@@ -443,7 +434,7 @@ def create_app(
         for linked_item in config.linked_items:
             try:
                 results.append(refresh_linked_item(linked_item))
-            except ProviderAPIError as exc:
+            except PlaidAPIError as exc:
                 logger.exception("Refresh failed for item_id=%s", linked_item.item_id)
                 details = exc.details or {}
                 message = str(details.get("error_message") or details.get("errorMessage") or exc)
@@ -481,9 +472,9 @@ def create_app(
 
         try:
             refreshed = refresh_linked_item(linked_item)
-        except ProviderAPIError as exc:
+        except PlaidAPIError as exc:
             logger.exception("Refresh failed for account_id=%s", account_id)
-            raise _provider_http_exception(exc) from exc
+            raise _plaid_http_exception(exc) from exc
 
         return {
             "status": "refreshed",

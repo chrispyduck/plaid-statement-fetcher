@@ -78,7 +78,7 @@ def test_plaintext_access_token_compatibility_without_secret(tmp_path) -> None:
     assert config.linked_items[0].access_token == "access-plain"
 
 
-def test_provider_defaults_to_plaid_and_round_trips(tmp_path) -> None:
+def test_linked_item_round_trips(tmp_path) -> None:
     settings = Settings(plaid_env="sandbox", PSF_CONFIG_ROOT=tmp_path)
 
     upsert_linked_item(
@@ -93,12 +93,12 @@ def test_provider_defaults_to_plaid_and_round_trips(tmp_path) -> None:
     )
 
     config = load_configuration(settings)
-    assert config.linked_items[0].provider == "plaid"
+    assert config.linked_items[0].item_id == "item_1"
 
 
-def test_migrates_pre_provider_column_linked_items_table(tmp_path) -> None:
-    # Regression test: a database created before the provider column existed must
-    # upgrade cleanly and treat every pre-existing row as a Plaid item.
+def test_loads_legacy_linked_items_table_with_provider_column(tmp_path) -> None:
+    # Regression test: databases created while a provider column existed keep it (with
+    # its default). They must still load, and accept new items that don't set it.
     settings = Settings(plaid_env="sandbox", PSF_CONFIG_ROOT=tmp_path)
     db_path = tmp_path / "state.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,6 +109,7 @@ def test_migrates_pre_provider_column_linked_items_table(tmp_path) -> None:
             """
             CREATE TABLE linked_items (
                 item_id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL DEFAULT 'plaid',
                 institution_id TEXT NOT NULL,
                 institution_name TEXT NOT NULL,
                 institution_logo TEXT,
@@ -134,7 +135,21 @@ def test_migrates_pre_provider_column_linked_items_table(tmp_path) -> None:
         conn.close()
 
     config = load_configuration(settings)  # must not raise
-    assert config.linked_items[0].provider == "plaid"
+    assert config.linked_items[0].item_id == "item_old"
+
+    upsert_linked_item(
+        settings,
+        LinkedItem(
+            institution_id="ins_2",
+            institution_name="Bank B",
+            item_id="item_new",
+            access_token="token_2",
+        ),
+    )
+    assert {item.item_id for item in load_configuration(settings).linked_items} == {
+        "item_old",
+        "item_new",
+    }
 
 
 def test_upsert_linked_item_preserves_existing_alias(tmp_path) -> None:
